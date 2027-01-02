@@ -1,0 +1,111 @@
+---
+title: ML-DSA
+description: Module-lattice-based digital signatures (FIPS 204).
+---
+
+## Sign and verify
+
+```rust
+use turkey::mldsa::{
+    MLDSA_RAND_BYTES, MLDSA_SEED_BYTES, MLDSA_WS_BYTES, MLDSA65_PK_BYTES,
+    MLDSA65_SIG_BYTES, MlDsa65, MlDsa65Signer, MlDsaSignOpts,
+};
+use turkey::rng::os_entropy;
+use turkey::{Error, SecretBuf, Workspace};
+
+const CONTEXT: &[u8] = b"myapp v1 release";
+
+// The seed is the private key.
+fn new_keypair() -> Result<(SecretBuf<MLDSA_SEED_BYTES>, [u8; MLDSA65_PK_BYTES]), Error> {
+    let mut scratch = vec![0u8; MLDSA_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    let mut seed = SecretBuf::<MLDSA_SEED_BYTES>::zeroed();
+    let mut public_key = [0u8; MLDSA65_PK_BYTES];
+    os_entropy(&mut *seed)?;
+    MlDsa65::keygen_from_seed(&mut public_key, None, &seed, &mut workspace)?;
+    Ok((seed, public_key))
+}
+
+fn sign(
+    seed: &[u8; MLDSA_SEED_BYTES],
+    message: &[u8],
+) -> Result<[u8; MLDSA65_SIG_BYTES], Error> {
+    let mut scratch = vec![0u8; MLDSA_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    let signer = Box::new(MlDsa65Signer::from_seed(seed, &mut workspace)?); // ~48 KiB
+    let mut random = SecretBuf::<MLDSA_RAND_BYTES>::zeroed();
+    os_entropy(&mut *random)?;
+
+    let mut signature = [0u8; MLDSA65_SIG_BYTES];
+    signer.sign(
+        &mut signature,
+        message,
+        CONTEXT,
+        MlDsaSignOpts::hedged(&random),
+        &mut workspace,
+    )?;
+    Ok(signature)
+}
+
+fn verify(
+    public_key: &[u8; MLDSA65_PK_BYTES],
+    signature: &[u8; MLDSA65_SIG_BYTES],
+    message: &[u8],
+) -> Result<(), Error> {
+    let mut scratch = vec![0u8; MLDSA_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    MlDsa65::verify(public_key, signature, message, CONTEXT, &mut workspace)
+}
+```
+
+Use `MlDsaSignOpts::deterministic()` for deterministic FIPS 204 signing, and chain `.checked()` on either mode to verify the signature before returning it.
+
+## Incremental signing
+
+For messages that do not fit in memory, compute the message representative (`mu`) incrementally and sign it with `sign_mu`. For verification, use `MlDsa65::mu_builder` or `MlDsa65Verifier::mu_builder` and pass `mu` to `verify_mu`.
+
+```rust
+use std::error::Error as StdError;
+use std::io::Read;
+use turkey::Workspace;
+use turkey::mldsa::{MLDSA_RAND_BYTES, MLDSA65_SIG_BYTES, MlDsa65Signer, MlDsaSignOpts};
+
+fn sign_reader(
+    signer: &MlDsa65Signer,
+    mut reader: impl Read,
+    random: &[u8; MLDSA_RAND_BYTES],
+    workspace: &mut Workspace<'_>,
+) -> Result<[u8; MLDSA65_SIG_BYTES], Box<dyn StdError>> {
+    let mut builder = signer.mu_builder(&[])?;
+    let mut buffer = [0u8; 4096];
+    loop {
+        let bytes_read = reader.read(&mut buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        builder.update(&buffer[..bytes_read]);
+    }
+    let mu = builder.finalize();
+
+    let mut signature = [0u8; MLDSA65_SIG_BYTES];
+    signer.sign_mu(&mut signature, &mu, MlDsaSignOpts::hedged(random), workspace)?;
+    Ok(signature)
+}
+```
+
+The result is a standard ML-DSA signature that `MlDsa65::verify` accepts for the complete message.
+
+| Parameter set | Type aliases | Public key | Signature | Signer handle |
+| --- | --- | --- | --- | --- |
+| ML-DSA-44 | `MlDsa44`, `MlDsa44Signer`, `MlDsa44Verifier` | 1,312 | 2,420 | 28,800 |
+| ML-DSA-65 | `MlDsa65`, `MlDsa65Signer`, `MlDsa65Verifier` | 1,952 | 3,309 | 48,768 |
+| ML-DSA-87 | `MlDsa87`, `MlDsa87Signer`, `MlDsa87Verifier` | 2,592 | 4,627 | 81,536 |
+
+Sizes are in bytes.
+
+## Usage notes
+
+- **Handles are large.** Store `MlDsaSigner` / `MlDsaVerifier` on the heap (`Box`) or in a [`SecretArena`](../system/secret-memory.mdx) to avoid overflowing small thread stacks.
+- **Signer and verifier must use the same context string**, at most 255 bytes (`MLDSA_MAX_CONTEXT_BYTES`). A mismatch returns `Err(Error::InvalidSignature)`; a context over 255 bytes returns `Err(Error::InvalidInput)`.
+- **Signing latency is variable.** The algorithm uses rejection sampling. The number of iterations does not reveal the private key.
+- **For repeated verification under one public key**, construct an `MlDsa65Verifier::new(&public_key, &mut workspace)` and call `verifier.verify(...)`.

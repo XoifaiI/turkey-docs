@@ -1,0 +1,69 @@
+---
+title: Random number generation
+description: OS entropy and a fast-key-erasure CSPRNG based on AES-256-CTR.
+---
+
+## OS entropy
+
+Requires the `os-entropy` Cargo feature on `turkey`.
+
+```rust
+use turkey::Error;
+use turkey::rng::os_entropy;
+
+fn new_key() -> Result<[u8; 32], Error> {
+    let mut key = [0u8; 32];
+    os_entropy(&mut key)?;
+    Ok(key)
+}
+```
+
+| Platform | Source |
+| --- | --- |
+| Linux, Android | `getrandom`, or `/dev/urandom` on kernels without it |
+| macOS, BSD | `getentropy` / `arc4random_buf` |
+| Windows | `BCryptGenRandom` |
+
+## Userspace CSPRNG
+
+Avoids a system call per request. Preferable for frequent, small requests.
+
+```rust
+use turkey::Error;
+use turkey::rng::Rng;
+
+fn lots() -> Result<([[u8; 24]; 1000], u64), Error> {
+    let mut rng = Rng::from_os(&[])?;
+    let mut nonces = [[0u8; 24]; 1000];
+    for nonce in &mut nonces {
+        rng.fill_bytes(nonce)?;
+    }
+    // Uniform in [0, 6).
+    let dice = rng.uniform_u64(6)?;
+    Ok((nonces, dice)) // `rng` is zeroized on drop
+}
+```
+
+## Freestanding use
+
+Without the `os-entropy` feature, the caller supplies the seed.
+
+```rust
+use turkey::Error;
+use turkey::rng::{RNG_MIN_SEED_BYTES, Rng};
+
+fn start_rng(hardware_seed: &[u8; RNG_MIN_SEED_BYTES]) -> Result<Rng, Error> {
+    Rng::from_seed(hardware_seed, b"myapp")
+}
+```
+
+Call `rng.reseed(entropy, addl)` or `rng.reseed_os(addl)` (with `os-entropy`) to mix fresh entropy into a running generator.
+
+## Usage notes
+
+- **Always check the `Result` of `os_entropy`.** On failure it returns `Err(Error::OsEntropy)` and zeroizes the buffer, so ignoring the error yields an all-zero key.
+- **`getrandom` blocks during early boot** until the kernel has collected sufficient entropy.
+- **Fork safety on Unix:** `Rng::from_os` automatically detects `fork()` and reseeds from OS entropy in the child before returning bytes. `Rng::from_seed` remains deterministic across forks; call `reseed` or `reseed_os` in the child if divergence is required.
+- **`Rng` requires `&mut self`.** Use one instance per thread or synchronize externally.
+- **Reducing a random value with `%` introduces modulo bias.** Use `Rng::uniform_u64`.
+- **Seeds require at least 32 bytes (`RNG_MIN_SEED_BYTES`) with full entropy.** The library validates the length but cannot validate entropy. Timestamps and serial numbers are not entropy sources.

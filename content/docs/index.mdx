@@ -1,0 +1,69 @@
+---
+title: Quickstart
+description: Add turkey with Cargo and perform authenticated encryption.
+---
+
+```toml title="Cargo.toml"
+[dependencies]
+turkey = { git = "https://github.com/XoifaiI/turkey.git", rev = "<pin-commit>", features = ["os-entropy"] }
+# Optional: OS-locked secret arenas and isolated stack execution
+turkey-mem = { git = "https://github.com/XoifaiI/turkey.git", rev = "<pin-commit>" }
+```
+
+```rust title="src/main.rs"
+use turkey::chacha::XChaCha20Poly1305;
+use turkey::rng::os_entropy;
+use turkey::{Error, SecretBuf};
+
+fn main() -> Result<(), Error> {
+    let mut key = SecretBuf::<32>::zeroed();
+    let mut nonce = [0u8; 24];
+    os_entropy(&mut *key)?;
+    os_entropy(&mut nonce)?;
+
+    let mut message = *b"hello";
+
+    // In-place encryption.
+    let tag = XChaCha20Poly1305::seal_in_place(&key, &nonce, &[], &mut message)?;
+
+    // In-place decryption.
+    XChaCha20Poly1305::open_in_place(&key, &nonce, &[], &mut message, &tag)?;
+
+    println!("{}", String::from_utf8_lossy(&message));
+    Ok(()) // `key` is zeroized on drop
+}
+```
+
+```sh
+cargo run --release
+```
+
+## Requirements
+
+- **Compiler:** Rust 1.89 or later (Edition 2024). No C compiler or build script is required.
+- **x86-64:** AVX2, BMI1/2, ADX, AES-NI and PCLMULQDQ (Intel Broadwell, AMD Zen or later).
+- **AArch64:** NEON with the AES, PMULL and SHA-2 extensions.
+- **Unsupported CPUs:** there is no scalar fallback. Cryptographic functions return `Err(Error::UnsupportedCpu)`. See [CPU dispatch](./system/cpu-dispatch.mdx).
+
+## Crates and features
+
+| Crate | Contents |
+| --- | --- |
+| `turkey` | `#![no_std]`, zero runtime dependencies. All cryptographic primitives; no heap allocation and no system calls by default. |
+| `turkey-mem` | Optional `std` crate providing guarded, locked [`SecretArena`](./system/secret-memory.mdx) allocations, `mem_lock` and isolated stack execution. |
+
+Enable the `os-entropy` feature on `turkey` for [`os_entropy`](./system/random.mdx#os-entropy) and [`Rng::from_os`](./system/random.mdx#userspace-csprng). Without it, `turkey` makes no system calls.
+
+## Choosing a primitive
+
+| Use case | Primitive |
+| --- | --- |
+| Message encryption | [XChaCha20-Poly1305](./encrypt/chacha20-poly1305.mdx) |
+| File and stream encryption | [Chunked stream AEAD](./encrypt/chacha20-poly1305.mdx#chunked-streams) |
+| Maximum AEAD throughput | [AEGIS](./encrypt/aegis.mdx) |
+| AES interoperability | [AES-256-GCM](./encrypt/aes-256-gcm.mdx) |
+| Hashing | [BLAKE3](./hash/blake3.mdx), or [SHA-256](./hash/sha-2.mdx) for interoperability |
+| Key derivation | [HKDF](./hash/sha-2.mdx#hkdf) |
+| Key encapsulation | [X-Wing](./keys/x-wing.mdx) |
+| Digital signatures | [Ed25519](./keys/ed25519.mdx), [ML-DSA](./keys/ml-dsa.mdx) or [SLH-DSA](./keys/slh-dsa.mdx) for post-quantum security |
+| Password hashing | Not provided. Use an Argon2id implementation. |

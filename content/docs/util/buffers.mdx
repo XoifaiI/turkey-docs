@@ -1,0 +1,64 @@
+---
+title: Workspaces and buffers
+description: Caller-owned scratch workspaces and scatter-gather slice I/O.
+---
+
+## Workspaces
+
+`Workspace<'a>` wraps a caller-owned `&'a mut [u8]` slice as reusable scratch memory for algorithms that need large temporary buffers (ML-KEM, ML-DSA, SLH-DSA, X-Wing, Ed25519 batch verification and `self_test_ws`).
+
+```rust
+use turkey::xwing::{
+    XWING_CT_BYTES, XWING_SEED_BYTES, XWING_SS_BYTES, XWING_WS_BYTES, XWingDk,
+};
+use turkey::{Error, Workspace};
+
+fn decaps(
+    ciphertext: &[u8; XWING_CT_BYTES],
+    seed: &[u8; XWING_SEED_BYTES],
+) -> Result<[u8; XWING_SS_BYTES], Error> {
+    let mut scratch = [0u8; XWING_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+
+    let decapsulation_key = XWingDk::from_seed(seed, &mut workspace)?;
+    let mut shared_secret = [0u8; XWING_SS_BYTES];
+    decapsulation_key.decaps(&mut shared_secret, ciphertext, &mut workspace)?;
+    workspace.clear();
+    Ok(shared_secret)
+}
+```
+
+| Constant | Size |
+| --- | --- |
+| `MLKEM_WS_BYTES` | 24 KiB |
+| `XWING_WS_BYTES` | 24 KiB |
+| `SLHDSA_WS_BYTES` | 48 KiB (+ 36 KiB per parallel worker) |
+| `ED25519_BATCH_WS_BYTES` | 64 KiB |
+| `MLDSA_WS_BYTES` | 128 KiB |
+| `SELF_TEST_WS_BYTES` | 160 KiB |
+
+To place a workspace in locked, guard-paged memory, call `SecretArena::alloc_workspace`: see [Workspaces in an arena](../system/secret-memory.mdx#workspaces-in-an-arena).
+
+## Scatter-gather slices
+
+Every AEAD and incremental hash provides `*_slices` methods that process a list of non-contiguous `&[&[u8]]` / `&mut [&mut [u8]]` segments as one contiguous message without copying.
+
+```rust
+use turkey::Error;
+use turkey::sha2::{SHA256_BYTES, Sha256};
+
+fn hash_segments(segments: &[&[u8]]) -> Result<[u8; SHA256_BYTES], Error> {
+    let mut hasher = Sha256::new()?;
+    hasher.update_slices(segments)?;
+    Ok(hasher.finalize())
+}
+```
+
+For AEAD `seal_slices` and `open_slices`, the input and output segment lists do not need matching chunk boundaries — only the total input and output byte lengths must match.
+
+## Usage notes
+
+- **No alignment requirement on the workspace backing buffer.** `Workspace` aligns internal allocations automatically.
+- **Secret scopes wipe automatically on exit.** Every secret-handling call zeroizes the workspace up to its high-water mark before returning (including on errors). Public-only scopes (such as verification) skip wiping; call `workspace.clear()` if you also want public leftovers cleared.
+- **Tight workspaces:** ML-KEM and ML-DSA fall back to row-by-row matrix expansion when given a smaller workspace, returning `Err(Error::BufferTooSmall)` only if minimum scratch does not fit.
+- **Empty segments are allowed** in `*_slices` calls. Total segment lengths that overflow `u64` return `Err(Error::InvalidInput)`.

@@ -1,0 +1,70 @@
+---
+title: Self-test and fault detection
+description: Known-answer tests, checked signing and checked decapsulation.
+---
+
+## Self-test
+
+Runs known-answer and consistency tests on the kernels selected for the current CPU.
+
+```rust
+use turkey::{Error, SELF_TEST_WS_BYTES, Workspace, self_test_ws};
+
+fn startup_check() -> Result<(), Error> {
+    let mut scratch = vec![0u8; SELF_TEST_WS_BYTES]; // 160 KiB
+    let mut workspace = Workspace::new(&mut scratch);
+    self_test_ws(&mut workspace)
+}
+```
+
+`turkey::self_test()` requires no workspace and covers the core primitives without ML-KEM, ML-DSA, SLH-DSA, X-Wing or Ed25519 batch verification.
+
+## Checked signing
+
+Verifies or double-computes each signature before returning it. A fault during signing, such as a bit flip in memory, can otherwise produce a signature that reveals the private key.
+
+```rust
+use turkey::curve25519::Ed25519Signer;
+use turkey::rng::os_entropy;
+use turkey::{Error, SecretBuf};
+
+fn sign_checked(signer: &Ed25519Signer, message: &[u8]) -> Result<[u8; 64], Error> {
+    let mut random = SecretBuf::<32>::zeroed();
+    os_entropy(&mut *random)?;
+    signer.sign_checked(message, &random)
+}
+```
+
+All signature families provide checked modes:
+
+| Primitive | Checked API | Mechanism |
+| --- | --- | --- |
+| Ed25519 | `Ed25519Signer::sign_checked`, `sign_deterministic_checked` | Re-verifies the signature before returning; returns `Err(Error::Internal)` on mismatch |
+| ML-DSA | `MlDsaSignOpts::hedged(&random).checked()`, `deterministic().checked()` | Re-verifies the signature before returning; zeroizes `signature` and returns `Err(Error::Internal)` on mismatch |
+| SLH-DSA | `SlhDsaSignOpts::hedged(&random).checked()`, `deterministic().checked()` | Double-computes FORS and XMSS roots before WOTS+ signing and verifies the final signature |
+
+## Checked decapsulation
+
+`MlKemDk::decaps_checked` and `XWingDk::decaps_checked` run decapsulation twice and compare both shared secrets in constant time, zeroizing the output and returning `Err(Error::Internal)` if a transient fault causes them to disagree.
+
+```rust
+use turkey::mlkem::{MLKEM_SS_BYTES, MLKEM768_CT_BYTES, MlKem768Dk};
+use turkey::{Error, Workspace};
+
+fn decaps_checked(
+    decapsulation_key: &MlKem768Dk,
+    ciphertext: &[u8; MLKEM768_CT_BYTES],
+    workspace: &mut Workspace<'_>,
+) -> Result<[u8; MLKEM_SS_BYTES], Error> {
+    let mut shared_secret = [0u8; MLKEM_SS_BYTES];
+    decapsulation_key.decaps_checked(&mut shared_secret, ciphertext, workspace)?;
+    Ok(shared_secret)
+}
+```
+
+## Usage notes
+
+- **Self-tests are not run automatically.** A failure returns `Err(Error::SelfTest)` and does not disable the library, so the application must stop using it.
+- **The self-test is not a FIPS 140-3 validation.**
+- **Checked signing adds the cost of one verification** (or one extra Phase-A root pass for SLH-DSA). Checked decapsulation doubles decapsulation cost.
+- **These measures reduce the risk of transient fault attacks but do not eliminate them.** An attacker with physical access may inject multiple correlated faults.

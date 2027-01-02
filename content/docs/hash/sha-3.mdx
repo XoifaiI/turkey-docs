@@ -1,0 +1,58 @@
+---
+title: SHA-3 and SHAKE
+description: Fixed-length hashes and extendable-output functions (FIPS 202).
+---
+
+## Hashing
+
+```rust
+use turkey::Error;
+use turkey::keccak::{SHA3_256_BYTES, Sha3_256};
+
+fn hash_buffer(data: &[u8]) -> Result<[u8; SHA3_256_BYTES], Error> {
+    Sha3_256::digest(data)
+}
+
+fn hash_two(first: &[u8], second: &[u8]) -> Result<[u8; SHA3_256_BYTES], Error> {
+    let mut hasher = Sha3_256::new()?;
+    hasher.update(first);
+    hasher.update(second);
+    Ok(hasher.finalize())
+}
+```
+
+`Sha3_512` provides the 64-byte counterpart (`SHA3_512_BYTES`).
+
+## Extendable output
+
+```rust
+use turkey::Error;
+use turkey::keccak::Shake256;
+
+fn any_length(data: &[u8], output: &mut [u8]) -> Result<(), Error> {
+    Shake256::squeeze(data, output)
+}
+
+// Incremental squeezing: `finalize_xof` transitions from absorb to read-only squeeze.
+fn two_pieces(data: &[u8]) -> Result<([u8; 16], [u8; 100]), Error> {
+    let mut hasher = Shake256::new()?;
+    hasher.update(data);
+    let mut reader = hasher.finalize_xof();
+
+    let mut first = [0u8; 16];
+    let mut second = [0u8; 100];
+    reader.read(&mut first);
+    reader.read(&mut second);
+    Ok((first, second))
+}
+```
+
+`Shake128` and `Shake256` also provide `x4` and `x8` multi-lane batch functions (`Shake128::x4`, `Shake256::x8`) for hashing 4 or 8 independent inputs in parallel.
+
+## Usage notes
+
+- **SHAKE output length is not an input to the function.** A shorter output is a prefix of a longer one for the same input. Encode the length in the input if the outputs must be independent.
+- **Absorb and squeeze phases are enforced by type.** `finalize_xof` consumes `Shake128` / `Shake256` and returns a `ShakeReader`, so absorbing after squeezing is a compile-time error.
+- **Internal sponge state is zeroized automatically on drop** for `Sha3_*`, `Shake*` and `ShakeReader`.
+- **Concatenated inputs are ambiguous.** `"ab" || "c"` and `"a" || "bc"` produce the same digest. Use length-prefixed encoding for multi-field input.
+- **Not suitable for password hashing.** Use Argon2id.

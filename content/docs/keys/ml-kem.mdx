@@ -1,0 +1,79 @@
+---
+title: ML-KEM
+description: Module-lattice-based key encapsulation (FIPS 203).
+---
+
+Prefer [X-Wing](./x-wing.mdx) for new protocols. It combines ML-KEM-768 with X25519.
+
+```rust
+use turkey::mlkem::{
+    MLKEM_RAND_BYTES, MLKEM_SEED_BYTES, MLKEM_SS_BYTES, MLKEM_WS_BYTES,
+    MLKEM768_CT_BYTES, MLKEM768_EK_BYTES, MlKem768, MlKem768Dk,
+};
+use turkey::rng::os_entropy;
+use turkey::{Error, SecretBuf, Workspace};
+
+// 1. Receiver: generate a key pair, publish `encapsulation_key`.
+fn receiver_keys(
+) -> Result<(MlKem768Dk, SecretBuf<MLKEM_SEED_BYTES>, [u8; MLKEM768_EK_BYTES]), Error> {
+    let mut scratch = [0u8; MLKEM_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    let mut seed = SecretBuf::<MLKEM_SEED_BYTES>::zeroed();
+    let mut encapsulation_key = [0u8; MLKEM768_EK_BYTES];
+    os_entropy(&mut *seed)?;
+    MlKem768::keygen_from_seed(&mut encapsulation_key, None, &seed, &mut workspace)?;
+    let decapsulation_key = MlKem768Dk::from_seed(&seed, &mut workspace)?;
+    Ok((decapsulation_key, seed, encapsulation_key))
+}
+
+// 2. Sender: encapsulate, transmit `ciphertext`.
+fn sender_agree(
+    encapsulation_key: &[u8; MLKEM768_EK_BYTES],
+) -> Result<([u8; MLKEM768_CT_BYTES], [u8; MLKEM_SS_BYTES]), Error> {
+    let mut scratch = [0u8; MLKEM_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    let mut random = SecretBuf::<MLKEM_RAND_BYTES>::zeroed();
+    os_entropy(&mut *random)?;
+    let mut ciphertext = [0u8; MLKEM768_CT_BYTES];
+    let mut shared_secret = [0u8; MLKEM_SS_BYTES];
+    MlKem768::encaps(
+        &mut ciphertext,
+        &mut shared_secret,
+        encapsulation_key,
+        &random,
+        &mut workspace,
+    )?;
+    Ok((ciphertext, shared_secret))
+}
+
+// 3. Receiver: decapsulate `ciphertext`.
+fn receiver_agree(
+    decapsulation_key: &MlKem768Dk,
+    ciphertext: &[u8; MLKEM768_CT_BYTES],
+) -> Result<[u8; MLKEM_SS_BYTES], Error> {
+    let mut scratch = [0u8; MLKEM_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    let mut shared_secret = [0u8; MLKEM_SS_BYTES];
+    decapsulation_key.decaps(&mut shared_secret, ciphertext, &mut workspace)?;
+    Ok(shared_secret)
+}
+```
+
+Persist the 64-byte seed and reconstruct the decapsulation key with `MlKem768Dk::from_seed`. Pass `Some(&mut decapsulation_key_bytes)` instead of `None` to `MlKem768::keygen_from_seed` to obtain the expanded FIPS 203 encoding.
+
+| Parameter set | Type aliases | Encapsulation key | Decapsulation key | Ciphertext |
+| --- | --- | --- | --- | --- |
+| ML-KEM-512 | `MlKem512`, `MlKem512Ek`, `MlKem512Dk` | 800 | 1,632 | 768 |
+| ML-KEM-768 | `MlKem768`, `MlKem768Ek`, `MlKem768Dk` | 1,184 | 2,400 | 1,088 |
+| ML-KEM-1024 | `MlKem1024`, `MlKem1024Ek`, `MlKem1024Dk` | 1,568 | 3,168 | 1,568 |
+
+Sizes are in bytes. All parameter sets use a 64-byte seed (`MLKEM_SEED_BYTES`) and a 32-byte shared secret (`MLKEM_SS_BYTES`).
+
+## Usage notes
+
+- **Decapsulation uses implicit rejection**, as FIPS 203 requires. A modified ciphertext returns `Ok(())` with an unrelated shared secret.
+- **For fault-hardened decapsulation**, call `MlKemDk::decaps_checked`, which runs decapsulation twice and verifies both outputs match.
+- **Encapsulation validates the public key** and returns `Err(Error::InvalidKey)` for a non-canonical encoding.
+- **A KEM does not authenticate the peer.** Sign the encapsulation key or obtain it through an authenticated channel.
+- **Encapsulation randomness is secret** and must be generated per call. Together with the public key, it determines the shared secret.
+- **For repeated encapsulation to one public key**, construct an `MlKem768Ek::new(&encapsulation_key, &mut workspace)` and call `key.encaps(...)`.

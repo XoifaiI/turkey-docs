@@ -1,0 +1,108 @@
+---
+title: BLAKE3
+description: Parallel tree hash with keyed, key derivation and extendable-output modes.
+---
+
+## Hashing
+
+```rust
+use turkey::Error;
+use turkey::blake3::{BLAKE3_OUT_BYTES, Blake3};
+
+fn hash_buffer(data: &[u8]) -> Result<[u8; BLAKE3_OUT_BYTES], Error> {
+    Blake3::digest(data)
+}
+```
+
+## Keyed mode
+
+A message authentication code, equivalent in purpose to HMAC.
+
+```rust
+use turkey::Error;
+use turkey::blake3::Blake3;
+
+fn keyed_hash(key: &[u8; 32], message: &[u8]) -> Result<[u8; 32], Error> {
+    Blake3::keyed_hash(key, message)
+}
+
+fn keyed_check(key: &[u8; 32], mac: &[u8; 32], message: &[u8]) -> Result<(), Error> {
+    Blake3::keyed_verify(key, mac, message)
+}
+```
+
+## Key derivation
+
+```rust
+use turkey::Error;
+use turkey::blake3::Blake3;
+
+fn derive_file_key(master_key: &[u8; 32]) -> Result<[u8; 32], Error> {
+    let mut derived_key = [0u8; 32];
+    Blake3::derive_key(b"myapp 2026-12-28 file encryption", master_key, &mut derived_key)?;
+    Ok(derived_key)
+}
+```
+
+## Incremental hashing
+
+```rust
+use std::error::Error as StdError;
+use std::io::Read;
+use turkey::blake3::Blake3;
+
+fn hash_reader(mut reader: impl Read) -> Result<[u8; 32], Box<dyn StdError>> {
+    let mut hasher = Blake3::new()?;
+    let mut buffer = [0u8; 65_536];
+    loop {
+        let bytes_read = reader.read(&mut buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..bytes_read])?;
+    }
+    Ok(hasher.finalize())
+}
+```
+
+`Blake3::new_keyed` and `Blake3::new_derive_key` start the other modes. `finalize` and `finalize_xof(&mut output, seek_offset)` borrow `&self`, allowing repeated or seekable output without mutating the hasher; internal state is zeroized on drop.
+
+## Multithreaded hashing
+
+The library does not create threads. The caller supplies a [`ParallelExecutor`](../util/executors.mdx) backed by `std::thread::scope`, `rayon`, or an application thread pool.
+
+```rust
+use turkey::blake3::Blake3;
+use turkey::{Error, ParallelExecutor};
+
+struct ScopedPool(usize);
+
+impl ParallelExecutor for ScopedPool {
+    fn max_workers(&self) -> usize {
+        self.0
+    }
+
+    fn parallel_for(&self, num_workers: usize, worker_fn: &(dyn Fn(usize) + Sync)) {
+        std::thread::scope(|scope| {
+            for worker_id in 0..num_workers {
+                scope.spawn(move || worker_fn(worker_id));
+            }
+        });
+    }
+}
+
+fn hash_big(data: &[u8]) -> Result<[u8; 32], Error> {
+    let executor = ScopedPool(4);
+    Blake3::digest_parallel(data, &executor)
+}
+```
+
+`xof_parallel`, `keyed_hash_parallel` and `derive_key_parallel` accept the same executor.
+
+## Usage notes
+
+- **`finalize` does not consume the hasher**, which allows repeated or seeked XOF reads via `finalize_xof`. The context is zeroized on drop.
+- **The key derivation context must be a hardcoded, globally unique string.** It must not contain runtime data such as user input, salts or secrets.
+- **`parallel_for` must be synchronous.** It must not return until every worker has completed.
+- **Inputs below 64 KiB are hashed serially by default.** Override `min_chunk_bytes` on the executor to change the threshold; values below 32 KiB are raised to 32 KiB.
+- **Not suitable for password hashing.** Use Argon2id.

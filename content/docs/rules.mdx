@@ -1,0 +1,133 @@
+---
+title: API conventions
+description: Error handling, workspaces, ownership, zeroization and thread safety.
+---
+
+## Return values and errors
+
+Fallible functions return `Result<T, turkey::Error>`. `Error` is `#[non_exhaustive]` and implements `Display` and `core::error::Error`.
+
+```rust
+use turkey::Error;
+use turkey::aes::Aes256GcmKey;
+
+fn read_message(
+    key: &Aes256GcmKey,
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+    plaintext: &mut [u8],
+) -> Result<(), Error> {
+    key.open(nonce, &[], ciphertext, tag, plaintext)
+    // On `Err(Error::BadTag)`, `plaintext` has been zeroized.
+}
+```
+
+| Error | Cause |
+| --- | --- |
+| `Error::BadTag` | Authentication failed: incorrect key, nonce or associated data, or modified ciphertext. |
+| `Error::InvalidSignature` | Signature verification failed. |
+| `Error::InvalidKey` | Malformed key encoding. |
+| `Error::LowOrderPoint` | The peer's X25519 public key produces an all-zero shared secret. |
+| `Error::InvalidInput` | Precondition violation: wrong slice length, context over 255 bytes, or invalid options. |
+| `Error::BufferTooSmall` | Insufficient workspace or arena capacity. |
+| `Error::UnsupportedCpu` | The CPU lacks the required instruction set extensions. |
+| `Error::OsEntropy` | The OS random number generator failed. |
+| `Error::OsLockFailed` | The OS could not allocate, lock or protect the requested memory. |
+| `Error::SelfTest` | A [self-test](./util/fault-detection.mdx#self-test) failed. |
+| `Error::Internal` | An internal consistency check failed, such as checked signing or a misbehaving parallel executor. |
+
+## Prepared handles
+
+Long-lived keys, signers, verifiers and peers are represented as owned handle types (`Aes256GcmKey`, `MlKemDk`, `MlDsaSigner`, `Ed25519Verifier`, `X25519Peer`, etc.).
+
+- **Precomputation:** expensive expansions (key schedules, NTT matrices, comb tables, SHA-2 midstates) happen once at construction.
+- **Alignment:** handles carry any required alignment internally; no manual aligned allocation is needed.
+- **Zeroization on drop:** handles wipe their secret fields automatically in `Drop` and redact them in `Debug`.
+
+## Workspaces
+
+`turkey` performs no dynamic allocation. ML-KEM, ML-DSA, SLH-DSA, X-Wing, Ed25519 batch verification and the workspace self-test take a caller-provided [`Workspace`](./util/buffers.mdx) for scratch memory.
+
+```rust
+use turkey::mlkem::{
+    MLKEM_SEED_BYTES, MLKEM_WS_BYTES, MLKEM768_DK_BYTES, MLKEM768_EK_BYTES, MlKem768,
+};
+use turkey::{Error, Workspace};
+
+fn new_keypair(
+    seed: &[u8; MLKEM_SEED_BYTES],
+) -> Result<([u8; MLKEM768_EK_BYTES], [u8; MLKEM768_DK_BYTES]), Error> {
+    let mut scratch = [0u8; MLKEM_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    let mut encapsulation_key = [0u8; MLKEM768_EK_BYTES];
+    let mut decapsulation_key = [0u8; MLKEM768_DK_BYTES];
+    MlKem768::keygen_from_seed(
+        &mut encapsulation_key,
+        Some(&mut decapsulation_key),
+        seed,
+        &mut workspace,
+    )?;
+    Ok((encapsulation_key, decapsulation_key))
+}
+```
+
+| Constant | Size |
+| --- | --- |
+| `MLKEM_WS_BYTES` | 24 KiB |
+| `XWING_WS_BYTES` | 24 KiB |
+| `SLHDSA_WS_BYTES` | 48 KiB (+ 36 KiB per parallel worker) |
+| `ED25519_BATCH_WS_BYTES` (batch verification only) | 64 KiB |
+| `MLDSA_WS_BYTES` | 128 KiB |
+| `SELF_TEST_WS_BYTES` | 160 KiB |
+
+A workspace can be reused across calls on the same thread. Secret scratch scopes zeroize to their high-water mark before returning; public-only scopes (such as verification) skip unnecessary wiping. The backing buffer has no alignment requirement.
+
+## In-place and disjoint buffers
+
+Rust's borrowing rules prevent partial overlap between input and output slices. AEAD primitives provide explicit separate-buffer (`seal` / `open`) and in-place (`seal_in_place` / `open_in_place`) methods, plus scatter-gather `*_slices` variants.
+
+```rust
+use turkey::Error;
+use turkey::aes::Aes256GcmKey;
+
+fn encrypt_in_place(
+    key: &Aes256GcmKey,
+    nonce: &[u8; 12],
+    buffer: &mut [u8],
+) -> Result<[u8; 16], Error> {
+    key.seal_in_place(nonce, &[], buffer)
+}
+```
+
+On authentication failure (`Error::BadTag`), every `open*` function zeroizes its output buffer before returning.
+
+## Zeroization and constant-time comparison
+
+```rust
+use turkey::{SecretBuf, ct_cmp, zeroize};
+
+fn token_matches(expected: &[u8; 32], given: &[u8; 32]) -> bool {
+    ct_cmp(expected, given) // `==` is not constant-time
+}
+
+fn forget(key: &mut [u8; 32]) {
+    zeroize(key); // plain writes may be eliminated by the optimizer
+}
+
+fn scoped_secret() {
+    let _secret = SecretBuf::<32>::zeroed(); // wiped on drop and redacted in Debug
+}
+```
+
+`ct_cmp` returns `false` for empty slices or mismatched lengths, so an empty comparison never succeeds. See [Zeroization and constant-time](./util/constant-time.mdx).
+
+## Thread safety
+
+- **Prepared keys, signers, verifiers and peers** implement `Send + Sync` and can be shared across threads behind `&T` or `Arc<T>`.
+- **Workspaces, RNGs, AES-GCM sessions, streams, and hash or MAC contexts** require `&mut self` and are used from one thread at a time.
+- **Parallel hashing and signing** ([BLAKE3](./hash/blake3.mdx#multithreaded-hashing) and [SLH-DSA](./keys/slh-dsa.mdx#multithreaded-keygen-and-signing)) run on a caller-supplied [`ParallelExecutor`](./util/executors.mdx). The library never spawns threads.
+
+## Serialization
+
+Handle layouts are internal and are not a serialization format. Persist the raw key or seed bytes and reconstruct the handle.

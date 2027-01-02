@@ -1,0 +1,76 @@
+---
+title: X-Wing
+description: Hybrid post-quantum KEM combining ML-KEM-768 and X25519.
+---
+
+The shared secret remains secure if either ML-KEM-768 or X25519 is unbroken.
+
+```rust
+use turkey::rng::os_entropy;
+use turkey::xwing::{
+    XWING_CT_BYTES, XWING_EK_BYTES, XWING_ENCAPS_RAND_BYTES, XWING_SEED_BYTES,
+    XWING_SS_BYTES, XWING_WS_BYTES, XWing, XWingDk,
+};
+use turkey::{Error, SecretBuf, Workspace};
+
+// 1. Receiver: generate a key pair, publish `encapsulation_key`.
+fn receiver_keys() -> Result<(SecretBuf<XWING_SEED_BYTES>, [u8; XWING_EK_BYTES]), Error> {
+    let mut scratch = [0u8; XWING_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    let mut seed = SecretBuf::<XWING_SEED_BYTES>::zeroed();
+    let mut encapsulation_key = [0u8; XWING_EK_BYTES];
+    os_entropy(&mut *seed)?;
+    XWing::keygen_from_seed(&mut encapsulation_key, None, &seed, &mut workspace)?;
+    Ok((seed, encapsulation_key))
+}
+
+// 2. Sender: encapsulate, transmit `ciphertext`.
+fn sender_agree(
+    encapsulation_key: &[u8; XWING_EK_BYTES],
+) -> Result<([u8; XWING_CT_BYTES], [u8; XWING_SS_BYTES]), Error> {
+    let mut scratch = [0u8; XWING_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    let mut random = SecretBuf::<XWING_ENCAPS_RAND_BYTES>::zeroed();
+    os_entropy(&mut *random)?;
+    let mut ciphertext = [0u8; XWING_CT_BYTES];
+    let mut shared_secret = [0u8; XWING_SS_BYTES];
+    XWing::encaps(
+        &mut ciphertext,
+        &mut shared_secret,
+        encapsulation_key,
+        &random,
+        &mut workspace,
+    )?;
+    Ok((ciphertext, shared_secret))
+}
+
+// 3. Receiver: decapsulate `ciphertext`.
+fn receiver_agree(
+    ciphertext: &[u8; XWING_CT_BYTES],
+    seed: &[u8; XWING_SEED_BYTES],
+) -> Result<[u8; XWING_SS_BYTES], Error> {
+    let mut scratch = [0u8; XWING_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    let decapsulation_key = XWingDk::from_seed(seed, &mut workspace)?; // reusable across ciphertexts
+    let mut shared_secret = [0u8; XWING_SS_BYTES];
+    decapsulation_key.decaps(&mut shared_secret, ciphertext, &mut workspace)?;
+    Ok(shared_secret)
+}
+```
+
+| Object | Size in bytes |
+| --- | --- |
+| Seed (private key) | 32 |
+| Encapsulation key | 1,216 |
+| Ciphertext | 1,120 |
+| Shared secret | 32 |
+
+## Usage notes
+
+- **Decapsulation uses implicit rejection.** A modified ciphertext returns `Ok(())` with an unrelated shared secret. The mismatch is detected when AEAD authentication fails.
+- **For fault-hardened decapsulation**, call `XWingDk::decaps_checked`, which runs decapsulation twice and verifies both outputs match.
+- **For repeated encapsulation to one public key**, construct an `XWingEk::new(&encapsulation_key, &mut workspace)` and call `key.encaps(...)`.
+- **A KEM does not authenticate the peer.** Sign the encapsulation key or obtain it through an authenticated channel.
+- **Encapsulation randomness must be generated per call** and must never be reused.
+- **Derive one key per purpose** from the shared secret with [HKDF](../hash/sha-2.mdx#hkdf) and distinct `info` values.
+- **X-Wing is an IETF Internet-Draft**, not a published standard.

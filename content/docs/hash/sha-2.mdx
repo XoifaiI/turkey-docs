@@ -1,0 +1,92 @@
+---
+title: SHA-2, HMAC and HKDF
+description: SHA-256 and SHA-512 (FIPS 180-4), HMAC (RFC 2104) and HKDF (RFC 5869).
+---
+
+Every type and function has a SHA-512 counterpart (`Sha512`, `HmacSha512`, `HmacSha512Key`, `hkdf_sha512*`) with a 64-byte output.
+
+## Hashing
+
+```rust
+use std::error::Error as StdError;
+use std::io::Read;
+use turkey::Error;
+use turkey::sha2::{SHA256_BYTES, Sha256};
+
+fn hash_buffer(data: &[u8]) -> Result<[u8; SHA256_BYTES], Error> {
+    Sha256::digest(data)
+}
+
+fn hash_reader(mut reader: impl Read) -> Result<[u8; SHA256_BYTES], Box<dyn StdError>> {
+    let mut hasher = Sha256::new()?;
+    let mut buffer = [0u8; 4096];
+    loop {
+        let bytes_read = reader.read(&mut buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..bytes_read])?;
+    }
+    Ok(hasher.finalize())
+}
+```
+
+For hashing multiple independent messages in parallel on SIMD lanes, call `Sha256::digest_batch` (up to 16-way on AVX-512) or `Sha512::digest_batch` (up to 8-way).
+
+## HMAC
+
+```rust
+use turkey::Error;
+use turkey::sha2::{HmacSha256, HmacSha256Key, SHA256_BYTES};
+
+fn sign_request(key: &[u8; 32], message: &[u8]) -> Result<[u8; SHA256_BYTES], Error> {
+    HmacSha256::mac(key, message)
+}
+
+fn check_request(
+    key: &[u8; 32],
+    mac: &[u8; SHA256_BYTES],
+    message: &[u8],
+) -> Result<(), Error> {
+    HmacSha256::verify(key, mac, message)
+}
+
+// Reusable key handle for authenticating many messages under one key.
+fn prepared_mac(key: &[u8; 32], message: &[u8]) -> Result<[u8; SHA256_BYTES], Error> {
+    let prepared = HmacSha256Key::new(key)?;
+    prepared.mac(message)
+}
+```
+
+Call `prepared.start()` for incremental streaming HMAC (`update`, `update_slices`, `finalize`).
+
+## HKDF
+
+Derives multiple independent keys from a single secret. Each key requires a distinct `info` value for domain separation.
+
+```rust
+use turkey::sha2::{hkdf_sha256_expand, hkdf_sha256_extract};
+use turkey::{Error, SecretBuf};
+
+fn split_keys(
+    secret: &[u8],
+    salt: &[u8; 32],
+) -> Result<(SecretBuf<32>, SecretBuf<32>), Error> {
+    let prk = SecretBuf::new(hkdf_sha256_extract(salt, secret)?);
+    let mut client_key = SecretBuf::<32>::zeroed();
+    let mut server_key = SecretBuf::<32>::zeroed();
+    hkdf_sha256_expand(&prk, b"myapp v1 client", &mut *client_key)?;
+    hkdf_sha256_expand(&prk, b"myapp v1 server", &mut *server_key)?;
+    Ok((client_key, server_key))
+}
+```
+
+For a single derived key, `hkdf_sha256(salt, ikm, info, output)` combines extract and expand.
+
+## Usage notes
+
+- **Do not construct a MAC as `SHA-256(key || message)`.** The construction is vulnerable to length extension. Use HMAC.
+- **Verify MACs in constant time** with `HmacSha256::verify`, `HmacSha256Key::verify` or `ct_cmp`, never `==`.
+- **`finalize` consumes the hasher** and wipes its internal state on drop.
+- **These functions are not suitable for password hashing.** Use Argon2id.
+- **HKDF output is limited** to `HKDF_SHA256_MAX_OKM` (8,160 bytes) with SHA-256 and `HKDF_SHA512_MAX_OKM` (16,320 bytes) with SHA-512.

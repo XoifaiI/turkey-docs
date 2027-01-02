@@ -1,0 +1,144 @@
+---
+title: ChaCha20-Poly1305
+description: XChaCha20-Poly1305, ChaCha20-Poly1305 (RFC 8439) and a chunked stream AEAD.
+---
+
+## XChaCha20-Poly1305
+
+The 192-bit nonce is large enough to be generated randomly for every message.
+
+```rust
+use turkey::Error;
+use turkey::chacha::XChaCha20Poly1305;
+use turkey::rng::os_entropy;
+
+fn seal_message(
+    key: &[u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+    ciphertext: &mut [u8],
+) -> Result<([u8; 24], [u8; 16]), Error> {
+    let mut nonce = [0u8; 24];
+    os_entropy(&mut nonce)?;
+    let tag = XChaCha20Poly1305::seal(key, &nonce, aad, plaintext, ciphertext)?;
+    Ok((nonce, tag))
+}
+
+fn open_message(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+    plaintext: &mut [u8],
+) -> Result<(), Error> {
+    XChaCha20Poly1305::open(key, nonce, aad, ciphertext, tag, plaintext)
+}
+```
+
+Transmit the nonce and tag with the ciphertext. Neither is confidential.
+
+## ChaCha20-Poly1305
+
+The RFC 8439 construction with a 96-bit nonce, for protocol interoperability. Derive the nonce from a counter.
+
+```rust
+use turkey::Error;
+use turkey::chacha::ChaCha20Poly1305;
+
+fn seal_packet(
+    key: &[u8; 32],
+    counter: &mut u64,
+    plaintext: &[u8],
+    ciphertext: &mut [u8],
+) -> Result<[u8; 16], Error> {
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&counter.to_le_bytes());
+    *counter = counter.checked_add(1).ok_or(Error::InvalidInput)?;
+    ChaCha20Poly1305::seal(key, &nonce, &[], plaintext, ciphertext)
+}
+```
+
+## Chunked streams
+
+Each chunk is authenticated individually. Reordered, duplicated or omitted chunks cause the next `StreamPull::pull` to fail.
+
+```rust
+use std::error::Error as StdError;
+use std::io::{Read, Write};
+use turkey::chacha::{
+    STREAM_ABYTES, STREAM_HEADER_BYTES, StreamPull, StreamPush, StreamTag,
+};
+use turkey::rng::os_entropy;
+
+const CHUNK_SIZE: usize = 65_536;
+
+fn encrypt_file(
+    mut reader: impl Read,
+    mut writer: impl Write,
+    key: &[u8; 32],
+) -> Result<(), Box<dyn StdError>> {
+    let mut seed = [0u8; STREAM_HEADER_BYTES];
+    os_entropy(&mut seed)?;
+    let (mut stream, header) = StreamPush::new(key, &seed)?;
+    writer.write_all(&header)?;
+
+    let mut plaintext = vec![0u8; CHUNK_SIZE];
+    let mut ciphertext = vec![0u8; CHUNK_SIZE + STREAM_ABYTES];
+    loop {
+        let bytes_read = reader.read(&mut plaintext)?;
+        let is_final = bytes_read < CHUNK_SIZE;
+        let tag = if is_final { StreamTag::Final } else { StreamTag::Message };
+        let frame = &mut ciphertext[..bytes_read + STREAM_ABYTES];
+
+        stream.push(tag, &[], &plaintext[..bytes_read], frame)?;
+        writer.write_all(frame)?;
+        if is_final {
+            break;
+        }
+    }
+    turkey::zeroize(&mut plaintext);
+    Ok(())
+}
+
+fn decrypt_file(
+    mut reader: impl Read,
+    mut writer: impl Write,
+    key: &[u8; 32],
+) -> Result<(), Box<dyn StdError>> {
+    let mut header = [0u8; STREAM_HEADER_BYTES];
+    reader.read_exact(&mut header)?;
+    let mut stream = StreamPull::new(&header, key)?;
+
+    let mut ciphertext = vec![0u8; CHUNK_SIZE + STREAM_ABYTES];
+    let mut plaintext = vec![0u8; CHUNK_SIZE];
+    loop {
+        let bytes_read = reader.read(&mut ciphertext)?;
+        let out_len = bytes_read
+            .checked_sub(STREAM_ABYTES)
+            .ok_or("truncated stream")?;
+        let tag = stream.pull(&[], &ciphertext[..bytes_read], &mut plaintext[..out_len])?;
+        writer.write_all(&plaintext[..out_len])?;
+        if tag == StreamTag::Final {
+            break;
+        }
+    }
+
+    // Reject trailing data after the final chunk.
+    if reader.read(&mut [0u8; 1])? != 0 {
+        return Err("trailing data after final chunk".into());
+    }
+    turkey::zeroize(&mut plaintext);
+    Ok(())
+}
+```
+
+## Usage notes
+
+- **Nonce reuse under the same key is catastrophic.** It reveals the XOR of the plaintexts and permits forgery.
+- **Do not generate 96-bit nonces randomly.** The collision probability is too high for long-lived keys. Use a counter or XChaCha20-Poly1305.
+- **Use a separate key per direction.** Otherwise both peers' counters produce the same nonces.
+- **A stream is complete only after `StreamTag::Final`.** If the input ends before that tag, it was truncated. Discard all plaintext from the stream. Use `StreamTag::Rekey` to force an explicit ratchet mid-stream.
+- **Each encrypted chunk is exactly `STREAM_ABYTES` (17) bytes longer than its plaintext.** `StreamPush::push` writes `plaintext.len() + STREAM_ABYTES` bytes.
+- **Keys must be uniformly random.** Derive a key from a password with a password hashing function such as Argon2id.
+- **ChaCha20-Poly1305 is not key-committing.** Transmit a [key commitment](./aes-256-gcm.mdx#key-commitment) if the ciphertext must be bound to a single key.

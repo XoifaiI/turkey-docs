@@ -1,0 +1,89 @@
+---
+title: Ed25519
+description: Edwards-curve digital signatures (RFC 8032).
+---
+
+## Sign and verify
+
+Signing is hedged by default: the nonce is derived from the private key, the message and fresh randomness.
+
+```rust
+use turkey::curve25519::{
+    ED25519_PK_BYTES, ED25519_RAND_BYTES, ED25519_SEED_BYTES, ED25519_SIG_BYTES,
+    Ed25519, Ed25519Signer,
+};
+use turkey::rng::os_entropy;
+use turkey::{Error, SecretBuf};
+
+// The seed is the private key.
+fn new_keypair() -> Result<(SecretBuf<ED25519_SEED_BYTES>, [u8; ED25519_PK_BYTES]), Error> {
+    let mut seed = SecretBuf::<ED25519_SEED_BYTES>::zeroed();
+    os_entropy(&mut *seed)?;
+    let public_key = Ed25519::public_from_seed(&seed)?;
+    Ok((seed, public_key))
+}
+
+fn sign(
+    seed: &[u8; ED25519_SEED_BYTES],
+    message: &[u8],
+) -> Result<[u8; ED25519_SIG_BYTES], Error> {
+    let signer = Ed25519Signer::new(seed)?; // reusable across messages
+    let mut random = SecretBuf::<ED25519_RAND_BYTES>::zeroed();
+    os_entropy(&mut *random)?;
+    signer.sign(message, &random)
+}
+
+fn verify(
+    public_key: &[u8; ED25519_PK_BYTES],
+    signature: &[u8; ED25519_SIG_BYTES],
+    message: &[u8],
+) -> Result<(), Error> {
+    Ed25519::verify(public_key, signature, message)
+}
+```
+
+## Deterministic signing
+
+Produces RFC 8032 signatures, for protocols and test vectors that require them.
+
+```rust
+use turkey::Error;
+use turkey::curve25519::Ed25519Signer;
+
+fn sign_deterministic(signer: &Ed25519Signer, message: &[u8]) -> Result<[u8; 64], Error> {
+    signer.sign_deterministic(message)
+}
+```
+
+For fault-hardened signing, use `sign_checked` or `sign_deterministic_checked`, which verify the signature before returning it.
+
+## Batch verification
+
+```rust
+use turkey::curve25519::{
+    ED25519_BATCH_WS_BYTES, ED25519_RAND_BYTES, Ed25519, Ed25519BatchItem,
+};
+use turkey::rng::os_entropy;
+use turkey::{Error, Workspace};
+
+fn verify_all(items: &[Ed25519BatchItem<'_>]) -> Result<Vec<bool>, Error> {
+    let mut scratch = vec![0u8; ED25519_BATCH_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    let mut random = [0u8; ED25519_RAND_BYTES];
+    os_entropy(&mut random)?;
+    let mut valid = vec![false; items.len()];
+    Ed25519::verify_batch_filter(&mut valid, items, &random, &mut workspace)?;
+    Ok(valid)
+}
+```
+
+`Ed25519::verify_batch` provides all-or-nothing semantics and omits the per-item results.
+
+## Usage notes
+
+- **`Ed25519::verify_batch_filter` returns `Ok(())` when individual signatures are invalid.** Inspect `valid[i]` for each item.
+- **The batch verification randomizer must be unpredictable.** Otherwise an attacker can construct invalid signatures that pass verification.
+- **For repeated verification under one public key**, construct an `Ed25519Verifier::new(&public_key)` and call `verifier.verify(&signature, message)`.
+- **Apply domain separation when one key serves multiple protocols.** Prefix each message with a distinct context string.
+- **Verification is cofactored and rejects small-order points.** Implementations with different rules can disagree on maliciously constructed signatures, which matters for consensus protocols. Honestly generated signatures are unaffected.
+- **Ed25519 is not post-quantum secure.** See [ML-DSA](./ml-dsa.mdx) and [SLH-DSA](./slh-dsa.mdx).

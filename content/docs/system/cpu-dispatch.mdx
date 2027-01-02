@@ -1,0 +1,70 @@
+---
+title: CPU dispatch
+description: Runtime CPU feature detection and kernel selection.
+---
+
+CPU features are detected on first use and cached in an atomic. Each primitive then selects the fastest kernel the CPU supports. No initialization call is required, and detection is thread-safe.
+
+```rust
+use turkey::{CpuCaps, Error, caps};
+
+fn check_cpu() -> Result<(), Error> {
+    let detected = caps();
+    println!("CPU features: {detected}");
+
+    #[cfg(target_arch = "x86_64")]
+    let required = CpuCaps::X86_BASELINE;
+    #[cfg(target_arch = "aarch64")]
+    let required = CpuCaps::ARM64_BASELINE;
+
+    if detected.contains(required) {
+        Ok(())
+    } else {
+        Err(Error::UnsupportedCpu)
+    }
+}
+```
+
+Detection uses `CPUID` and `XGETBV` on x86-64, and operating system queries (`getauxval`, `sysctl`, `IsProcessorFeaturePresent`) on AArch64. A feature is used only if both the CPU and the operating system support it.
+
+## Kernel selection
+
+Listed in order of preference. The last entry is the baseline.
+
+| Primitive | x86-64 | AArch64 |
+| --- | --- | --- |
+| AES-256-GCM, AEGIS | VAES 512-bit, VAES 256-bit, AES-NI | AES with SHA-3 extensions, AES |
+| CSPRNG | VAES 512-bit, VAES 256-bit, AES-NI | AES |
+| ChaCha20-Poly1305 | AVX-512 IFMA, AVX2 | SVE2, NEON |
+| X25519, Ed25519 | AVX-512 IFMA, AVX2 with ADX | 64-bit multiply kernels (selected by SHA-3 extensions), NEON |
+| ML-KEM, ML-DSA | AVX-512, AVX2 | NEON (with SHA-3 extensions), NEON with interleaved scalar Keccak |
+| SLH-DSA (SHA-2) | AVX-512 + SHA-NI, AVX-512, SHA-NI, AVX2 | SHA-512 + SHA-2, SHA-2 |
+| SLH-DSA (SHAKE) | AVX-512 (x8/x4), AVX2 (x4) | SVE2, SHA-3, NEON |
+| SHA-256 | AVX-512 (16-way), SHA-NI, AVX2 | SHA-2 extensions |
+| SHA-512 | SHA512-NI, AVX-512, AVX2 | SHA-512 and SHA-3 extensions, NEON |
+| SHA-3, SHAKE | AVX-512, AVX2 | SHA-3 extensions with SVE2, SHA-3 extensions, 64-bit scalar with NEON |
+| BLAKE3 | AVX-512, AVX2 | SVE2, NEON |
+
+## Restricting features
+
+Selects a lower tier for testing or benchmarking. A mask can only remove features, never add them.
+
+```rust
+use turkey::{CpuCaps, set_cap_mask};
+
+fn force_baseline() {
+    set_cap_mask(CpuCaps::X86_BASELINE | CpuCaps::ARM64_BASELINE);
+}
+
+fn restore_detected() {
+    set_cap_mask(u64::MAX);
+}
+```
+
+## Usage notes
+
+- **There is no scalar fallback.** Below the baseline, cryptographic functions return `Err(Error::UnsupportedCpu)`.
+- **Virtual machines may hide CPU features.** The default QEMU CPU model does not expose AVX2. Use `-cpu host`.
+- **AVX-512 kernels require VBMI and VBMI2** (Ice Lake, Zen 4 or later). Skylake-X and Cascade Lake use AVX2, because AVX-512 reduces their clock frequency.
+- **Reinitialize prepared handles after changing the mask.** The mask applies process-wide, so set it before other threads call the library.
+- **Data-independent timing (`FEAT_DIT`) is enabled automatically** on AArch64 CPUs that report it, for the duration of operations on secret data. The mask cannot disable `DIT` or `SB`.

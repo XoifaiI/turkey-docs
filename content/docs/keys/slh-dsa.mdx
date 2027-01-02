@@ -1,0 +1,113 @@
+---
+title: SLH-DSA
+description: Stateless hash-based digital signatures (FIPS 205).
+---
+
+SLH-DSA relies solely on the security of its underlying hash function (SHA-2 or SHAKE), with no lattice assumptions. All 12 FIPS 205 parameter sets are provided.
+
+## Sign and verify
+
+```rust
+use turkey::rng::os_entropy;
+use turkey::slhdsa::{
+    SLHDSA_WS_BYTES, SlhDsa, SlhDsaParams, SlhDsaSha2_128f, SlhDsaSha2_128fSigner,
+    SlhDsaSignOpts,
+};
+use turkey::{Error, SecretBuf, Workspace};
+
+type Params = SlhDsaSha2_128f;
+const CONTEXT: &[u8] = b"myapp v1 firmware";
+
+fn new_keypair() -> Result<(SecretBuf<{ Params::SEED_BYTES }>, [u8; Params::PK_BYTES]), Error> {
+    let mut scratch = vec![0u8; SLHDSA_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    let mut seed = SecretBuf::<{ Params::SEED_BYTES }>::zeroed();
+    let mut public_key = [0u8; Params::PK_BYTES];
+    os_entropy(&mut *seed)?;
+    SlhDsa::<Params>::keygen_from_seed(&mut public_key, None, &seed, &mut workspace)?;
+    Ok((seed, public_key))
+}
+
+fn sign(seed: &[u8; Params::SEED_BYTES], message: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut scratch = vec![0u8; SLHDSA_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    let signer = SlhDsaSha2_128fSigner::from_seed(seed, &mut workspace)?;
+    let mut random = SecretBuf::<{ Params::RAND_BYTES }>::zeroed();
+    os_entropy(&mut *random)?;
+
+    let mut signature = vec![0u8; Params::SIG_BYTES];
+    signer.sign(
+        &mut signature,
+        message,
+        CONTEXT,
+        SlhDsaSignOpts::hedged(&*random),
+        &mut workspace,
+    )?;
+    Ok(signature)
+}
+
+fn verify(
+    public_key: &[u8; Params::PK_BYTES],
+    signature: &[u8],
+    message: &[u8],
+) -> Result<(), Error> {
+    let mut scratch = vec![0u8; SLHDSA_WS_BYTES];
+    let mut workspace = Workspace::new(&mut scratch);
+    SlhDsa::<Params>::verify(public_key, signature, message, CONTEXT, &mut workspace)
+}
+```
+
+Use `SlhDsaSignOpts::deterministic()` for deterministic signing, and chain `.checked()` to double-compute FORS and XMSS roots before WOTS+ signing to detect transient faults.
+
+## Multithreaded keygen and signing
+
+`SlhDsa::keygen_from_seed_parallel` and `SlhDsaSignOpts::parallel(&executor)` distribute FORS trees and split XMSS subtrees across a caller-supplied [`ParallelExecutor`](../util/executors.mdx). Size the workspace to `SLHDSA_WS_BYTES + workers * SLHDSA_PAR_SLOT_BYTES` (36 KiB per worker).
+
+```rust
+use turkey::slhdsa::{
+    SLHDSA_PAR_SLOT_BYTES, SLHDSA_WS_BYTES, SlhDsaParams, SlhDsaSha2_128f,
+    SlhDsaSha2_128fSigner, SlhDsaSignOpts,
+};
+use turkey::{Error, ParallelExecutor, Workspace};
+
+fn sign_parallel(
+    signer: &SlhDsaSha2_128fSigner,
+    message: &[u8],
+    executor: &dyn ParallelExecutor,
+) -> Result<Vec<u8>, Error> {
+    let workspace_len = SLHDSA_WS_BYTES + executor.max_workers() * SLHDSA_PAR_SLOT_BYTES;
+    let mut scratch = vec![0u8; workspace_len];
+    let mut workspace = Workspace::new(&mut scratch);
+    let mut signature = vec![0u8; SlhDsaSha2_128f::SIG_BYTES];
+    signer.sign(
+        &mut signature,
+        message,
+        &[],
+        SlhDsaSignOpts::deterministic().parallel(executor),
+        &mut workspace,
+    )?;
+    Ok(signature)
+}
+```
+
+## Parameter sets
+
+Each security level has a `Sha2` and `Shake` family, in `-s` (smaller signatures, slower signing) and `-f` (faster signing, larger signatures) variants.
+
+| Parameter set | Seed | Public key | Secret key | Signature |
+| --- | --- | --- | --- | --- |
+| `SlhDsaSha2_128s`, `SlhDsaShake128s` | 48 | 32 | 64 | 7,856 |
+| `SlhDsaSha2_128f`, `SlhDsaShake128f` | 48 | 32 | 64 | 17,088 |
+| `SlhDsaSha2_192s`, `SlhDsaShake192s` | 72 | 48 | 96 | 16,224 |
+| `SlhDsaSha2_192f`, `SlhDsaShake192f` | 72 | 48 | 96 | 35,664 |
+| `SlhDsaSha2_256s`, `SlhDsaShake256s` | 96 | 64 | 128 | 29,792 |
+| `SlhDsaSha2_256f`, `SlhDsaShake256f` | 96 | 64 | 128 | 49,856 |
+
+Sizes are in bytes.
+
+## Usage notes
+
+- **Signatures are large and signing is much slower than ML-DSA**, especially for `-s` parameter sets. Prefer SLH-DSA for long-lived roots, firmware signing or conservative fallback signatures.
+- **Signer and verifier must use the same context string**, at most 255 bytes (`SLHDSA_MAX_CTX_BYTES`).
+- **For repeated verification under one public key**, construct an `SlhDsaVerifier::new(&public_key)` to cache the precomputed `PK.seed` SHA-2 midstates.
+- **If the workspace is smaller than `SLHDSA_WS_BYTES + workers * SLHDSA_PAR_SLOT_BYTES`**, parallel signing automatically clamps the worker count to what fits.

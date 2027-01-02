@@ -1,0 +1,87 @@
+---
+title: Zeroization and constant-time
+description: Secure erasure, SecretBuf, and comparison, selection and swapping without secret-dependent branches.
+---
+
+## Zeroization
+
+```rust
+use turkey::aes::Aes256GcmKey;
+use turkey::sha2::hkdf_sha256;
+use turkey::{Error, SecretBuf, zeroize};
+
+fn session_key_init(master: &[u8; 32], salt: &[u8; 32]) -> Result<Aes256GcmKey, Error> {
+    let mut key = SecretBuf::<32>::zeroed(); // wiped on drop and redacted in Debug
+    hkdf_sha256(salt, master, b"myapp v1 session key", &mut *key)?;
+    Aes256GcmKey::new(&key)
+}
+
+fn erase_slice(buffer: &mut [u8]) {
+    zeroize(buffer); // plain `buffer.fill(0)` may be eliminated by the optimizer
+}
+```
+
+## Comparison
+
+```rust
+use turkey::ct_cmp;
+
+fn token_matches(expected: &[u8; 32], given: &[u8; 32]) -> bool {
+    ct_cmp(expected, given)
+}
+```
+
+Returns `true` if the slices are non-empty and equal, and `false` otherwise.
+
+## Selection and swapping
+
+Copies the key whose identifier matches, without revealing which entry matched.
+
+```rust
+use turkey::ct::{bit_to_mask_u64, ct_cmp, ct_select_bytes, zeroize};
+
+struct Entry {
+    id: [u8; 16],
+    key: [u8; 32],
+}
+
+fn find_key(output: &mut [u8; 32], entries: &[Entry], id: &[u8; 16]) -> bool {
+    let mut found = 0u64;
+    zeroize(output);
+
+    for entry in entries {
+        // No early exit.
+        let match_mask = bit_to_mask_u64(u64::from(ct_cmp(&entry.id, id)));
+        let previous = *output;
+        ct_select_bytes(output, match_mask, &entry.key, &previous);
+        found |= match_mask;
+    }
+    found != 0
+}
+```
+
+A mask is either `0` or `u64::MAX`.
+
+| Item | Behavior |
+| --- | --- |
+| `SecretBuf<N>` | Fixed-size secret byte array; zeroized on drop, `[REDACTED]` in `Debug` |
+| `zeroize(buf)` | DSE-resistant zeroization of a mutable byte slice |
+| `ct_cmp(a, b)` | Constant-time equality; returns `false` on empty slices or length mismatch |
+| `bit_to_mask_u64(bit)` | Converts `0` / `1` into `0` / `u64::MAX` through a value barrier |
+| `select_u64(mask, a, b)` | Returns `a` if the mask is set, otherwise `b` |
+| `ct_select_bytes(out, mask, a, b)` | Writes `a` if the mask is set, otherwise `b` |
+| `ct_cswap_bytes(mask, a, b)` | Swaps two slices in place if the mask is set |
+| `speculation_barrier()` | Architectural speculation fence (`lfence` on x86-64, `sb` / `dsb sy; isb` on AArch64) |
+
+## Value barriers
+
+`turkey::ct::value_barrier_u8` and `value_barrier_u64` return their argument unchanged via an empty inline assembly block, hiding its value range from LLVM so the optimizer cannot turn masked operations into branches. The helpers above already apply value barriers.
+
+## Usage notes
+
+- **`zeroize` erases only the slice it is given.** Copies in registers or spilled to the stack are not affected. See [isolated stack execution](../system/secret-memory.mdx#isolated-stack-execution).
+- **Prepared handles zeroize themselves on `Drop`.** No explicit `clear` call is needed.
+- **`ct_cmp` returns `false` for empty slices or mismatched lengths**, so an empty comparison never succeeds.
+- **Lengths are not secret.** Execution time depends on `len`.
+- **Pass only `0` or `u64::MAX` as a mask.** Any other value combines bits of both inputs.
+- **Do not use secret values as array indices or loop bounds.** Memory access patterns are observable through the cache.

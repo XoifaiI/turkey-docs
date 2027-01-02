@@ -1,0 +1,16 @@
+{
+  "pages": [
+    "index",
+    "rules",
+    "---Authenticated encryption---",
+    "...encrypt",
+    "---Hash functions---",
+    "...hash",
+    "---Key exchange and signatures---",
+    "...keys",
+    "---System---",
+    "...system",
+    "---Utilities---",
+    "...util"
+  ]
+}

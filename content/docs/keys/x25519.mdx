@@ -1,0 +1,65 @@
+---
+title: X25519
+description: Elliptic-curve Diffie-Hellman over Curve25519 (RFC 7748).
+---
+
+Prefer [X-Wing](./x-wing.mdx) for new protocols. It adds post-quantum security.
+
+```rust
+use turkey::curve25519::{X25519, X25519_PK_BYTES, X25519_SK_BYTES};
+use turkey::rng::os_entropy;
+use turkey::sha2::hkdf_sha256;
+use turkey::{Error, SecretBuf};
+
+fn new_keypair() -> Result<(SecretBuf<X25519_SK_BYTES>, [u8; X25519_PK_BYTES]), Error> {
+    let mut secret_key = SecretBuf::<X25519_SK_BYTES>::zeroed();
+    os_entropy(&mut *secret_key)?;
+    let public_key = X25519::public_from_secret(&secret_key)?;
+    Ok((secret_key, public_key))
+}
+
+// Both peers must pass `client_public` and `server_public` in the same order.
+fn agree(
+    my_secret: &[u8; 32],
+    peer_public: &[u8; 32],
+    client_public: &[u8; 32],
+    server_public: &[u8; 32],
+) -> Result<SecretBuf<32>, Error> {
+    let shared_secret = SecretBuf::new(X25519::exchange(my_secret, peer_public)?);
+    let mut info = [0u8; 9 + 32 + 32];
+    info[..9].copy_from_slice(b"myapp v1 ");
+    info[9..41].copy_from_slice(client_public);
+    info[41..73].copy_from_slice(server_public);
+
+    let mut derived_key = SecretBuf::<32>::zeroed();
+    hkdf_sha256(&[], &*shared_secret, &info, &mut *derived_key)?;
+    Ok(derived_key)
+}
+```
+
+## Prepared peers
+
+Precomputes a comb table for a public key used in multiple exchanges (falling back to the Montgomery ladder for twist or small-order points).
+
+```rust
+use turkey::Error;
+use turkey::curve25519::X25519Peer;
+
+fn exchange_many(
+    secret_keys: &[[u8; 32]],
+    peer_public: &[u8; 32],
+) -> Result<Vec<[u8; 32]>, Error> {
+    let peer = X25519Peer::new(peer_public)?;
+    secret_keys.iter().map(|secret| peer.exchange(secret)).collect()
+}
+```
+
+`X25519::exchange_batch` runs multiple independent exchanges across SIMD lanes.
+
+## Usage notes
+
+- **Do not use the raw shared secret as a key.** It is not uniformly distributed. Derive keys with HKDF and bind both public keys, as shown above.
+- **Abort the handshake on `Err(Error::LowOrderPoint)`.** The peer's public key forces an all-zero shared secret.
+- **`X25519::exchange_raw` omits the low-order check.** It exists for test vectors and protocol internals. Use `X25519::exchange`.
+- **Diffie-Hellman does not authenticate the peer.** Sign the public keys or obtain them through an authenticated channel.
+- **X25519 is not post-quantum secure.** Recorded traffic can be decrypted retroactively by a future quantum computer.

@@ -1,0 +1,75 @@
+---
+title: AEGIS
+description: High-throughput AES-based AEAD and MAC (RFC 10032).
+---
+
+## Seal and open
+
+```rust
+use turkey::Error;
+use turkey::aegis::Aegis256;
+use turkey::rng::os_entropy;
+
+fn seal_message(
+    key: &[u8; 32],
+    plaintext: &[u8],
+    ciphertext: &mut [u8],
+) -> Result<([u8; 32], [u8; 32]), Error> {
+    let mut nonce = [0u8; 32];
+    os_entropy(&mut nonce)?;
+    let tag = Aegis256::seal_256(key, &nonce, &[], plaintext, ciphertext)?;
+    Ok((nonce, tag))
+}
+
+fn open_message(
+    key: &[u8; 32],
+    nonce: &[u8; 32],
+    ciphertext: &[u8],
+    tag: &[u8; 32],
+    plaintext: &mut [u8],
+) -> Result<(), Error> {
+    Aegis256::open(key, nonce, &[], ciphertext, tag, plaintext)
+}
+```
+
+Use `seal` / `seal_in_place` / `seal_slices` for 16-byte tags and `seal_256` / `seal_in_place_256` / `seal_slices_256` for 32-byte tags. `open` accepts either tag length.
+
+## Variants
+
+| Type alias | Key size | Nonce size | Random nonce limit |
+| --- | --- | --- | --- |
+| `Aegis128L`, `Aegis128X2`, `Aegis128X4` | 16 bytes | 16 bytes | 2^48 messages per key |
+| `Aegis256`, `Aegis256X2`, `Aegis256X4` | 32 bytes | 32 bytes | No practical limit |
+
+The `X2` and `X4` variants process multiple lanes in parallel and target large messages on CPUs with vectorized AES (VAES). Benchmark on the target hardware before selecting one.
+
+## AEGISMAC
+
+```rust
+use turkey::Error;
+use turkey::aegis::Aegis128LMacKey;
+
+fn mac_setup(key: &[u8; 16]) -> Result<Aegis128LMacKey, Error> {
+    let nonce = [0u8; 16]; // AEGISMAC permits a fixed nonce.
+    Aegis128LMacKey::new(key, &nonce)
+}
+
+fn mac_sign(mac_key: &Aegis128LMacKey, data: &[u8]) -> Result<[u8; 32], Error> {
+    mac_key.mac_256(data)
+}
+
+fn mac_check(mac_key: &Aegis128LMacKey, tag: &[u8; 32], data: &[u8]) -> Result<(), Error> {
+    mac_key.verify_256(tag, data)
+}
+```
+
+For incremental MACs, call `mac_key.start()` to obtain an `Aegis128LMac` (or the corresponding variant), feed chunks with `update` / `update_slices`, and finish with `finalize` or `finalize_256`.
+
+## Usage notes
+
+- **Nonces must be unique per key when encrypting.** AEGISMAC is the only mode that permits nonce reuse.
+- **Do not share a key between AEAD and MAC operations.**
+- **Variants are not interoperable.** Each defines a distinct algorithm with different output for the same input.
+- **Tags must be 16 or 32 bytes**, and both peers must use the same length. Prefer 32.
+- **AEGISMAC is not a hash function or a PRF.** Collisions are easily constructed when the key is known, and tags must not be used as key material. Use [HKDF](../hash/sha-2.mdx#hkdf) for key derivation.
+- **AEGIS is not key-committing.** Transmit a [key commitment](./aes-256-gcm.mdx#key-commitment) if the ciphertext must be bound to a single key.

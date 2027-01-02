@@ -1,0 +1,53 @@
+---
+title: Executors
+description: Run parallel BLAKE3 and SLH-DSA workloads on a caller-supplied thread pool.
+---
+
+The library never spawns threads. Implement `turkey::ParallelExecutor` to adapt `std::thread::scope`, `rayon`, or an application thread pool.
+
+```rust
+use turkey::ParallelExecutor;
+
+pub struct ScopedPool {
+    workers: usize,
+}
+
+impl ParallelExecutor for ScopedPool {
+    fn max_workers(&self) -> usize {
+        self.workers
+    }
+
+    // Optional: return 0 (the default) to use `PAR_DEFAULT_MIN_BYTES` (64 KiB).
+    fn min_chunk_bytes(&self) -> usize {
+        65_536
+    }
+
+    fn parallel_for(&self, num_workers: usize, worker_fn: &(dyn Fn(usize) + Sync)) {
+        std::thread::scope(|scope| {
+            for worker_id in 0..num_workers {
+                scope.spawn(move || worker_fn(worker_id));
+            }
+        });
+    }
+}
+```
+
+## Supported operations
+
+- **BLAKE3:** [`Blake3::digest_parallel`](../hash/blake3.mdx#multithreaded-hashing), `xof_parallel`, `keyed_hash_parallel` and `derive_key_parallel`.
+- **SLH-DSA:** [`SlhDsa::keygen_from_seed_parallel`](../keys/slh-dsa.mdx#multithreaded-keygen-and-signing) and `SlhDsaSignOpts::parallel(&executor)`.
+
+## Worker contract and fail-closed checks
+
+`turkey` uses lock-free work stealing internally and enforces the executor contract at runtime:
+
+- **`parallel_for` must be synchronous.** It must join every worker before returning. If any worker is still running on return, the call returns `Err(Error::Internal)`.
+- **Each worker index in `0..num_workers` must be invoked at most once** (neither concurrently nor sequentially). Duplicate or out-of-range indices return `Err(Error::Internal)`.
+- **All chunks must complete.** If an executor skips workers and leaves work unfinished, the call returns `Err(Error::Internal)`.
+- **Worker hygiene:** for secret workloads (such as SLH-DSA), each worker automatically enters `FEAT_DIT` (on AArch64), receives an isolated 64-byte-aligned scratch slot from the caller's `Workspace`, zeroizes that slot on exit, and wipes its stack.
+
+## Usage notes
+
+- **Maximum workers:** capped at `PAR_MAX_WORKERS` (64).
+- **Small workloads run serially** when `max_workers <= 1`, there is only one chunk, or `work_bytes < min_chunk_bytes()`.
+- **SLH-DSA workspace sizing:** provide `SLHDSA_WS_BYTES + workers * SLHDSA_PAR_SLOT_BYTES` bytes; if the workspace is smaller, the worker count is automatically clamped to what fits.

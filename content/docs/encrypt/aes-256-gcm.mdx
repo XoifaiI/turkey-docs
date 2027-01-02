@@ -1,0 +1,116 @@
+---
+title: AES-256-GCM
+description: AES-256 in Galois/Counter Mode (NIST SP 800-38D).
+---
+
+## Seal and open
+
+```rust
+use turkey::Error;
+use turkey::aes::Aes256GcmKey;
+
+// Reusable across messages; zeroized automatically on drop.
+fn load_key(raw_key: &[u8; 32]) -> Result<Aes256GcmKey, Error> {
+    Aes256GcmKey::new(raw_key)
+}
+
+// In-place: `buffer` is replaced by the ciphertext.
+fn encrypt(key: &Aes256GcmKey, nonce: &[u8; 12], buffer: &mut [u8]) -> Result<[u8; 16], Error> {
+    key.seal_in_place(nonce, &[], buffer)
+}
+
+fn decrypt(
+    key: &Aes256GcmKey,
+    nonce: &[u8; 12],
+    buffer: &mut [u8],
+    tag: &[u8; 16],
+) -> Result<(), Error> {
+    key.open_in_place(nonce, &[], buffer, tag)
+}
+```
+
+`&[]` is the associated data: optional input that is authenticated but not encrypted. Separate-buffer `seal` and `open` methods are also provided.
+
+## Counter-based sessions
+
+A session constructs each nonce from a 4-byte prefix and a monotonic 64-bit counter. The receiver decrypts with `Aes256GcmKey::open` and the transmitted nonce.
+
+```rust
+use turkey::Error;
+use turkey::aes::{Aes256GcmKey, Aes256GcmSession};
+
+fn start(key: &Aes256GcmKey) -> Result<Aes256GcmSession, Error> {
+    let prefix = [0, 0, 0, 1];
+    Aes256GcmSession::new(key, prefix)
+}
+
+fn send_message(
+    session: &mut Aes256GcmSession,
+    plaintext: &[u8],
+    ciphertext: &mut [u8],
+) -> Result<([u8; 16], [u8; 12]), Error> {
+    session.seal(&[], plaintext, ciphertext)
+}
+```
+
+## Scatter-gather I/O
+
+Every AEAD and incremental hash provides a `*_slices` variant that operates on non-contiguous buffers.
+
+```rust
+use turkey::Error;
+use turkey::aes::Aes256GcmKey;
+
+fn seal_parts(
+    key: &Aes256GcmKey,
+    nonce: &[u8; 12],
+    header: &[u8],
+    body: &[u8],
+    ciphertext: &mut [u8],
+) -> Result<[u8; 16], Error> {
+    key.seal_slices(nonce, &[], &[header, body], &mut [ciphertext])
+}
+```
+
+## Key commitment
+
+AES-GCM, ChaCha20-Poly1305 and AEGIS are not key-committing: a ciphertext can be constructed that authenticates under more than one key. This matters when a key is selected by trial decryption, derived from a password, or shared among multiple recipients.
+
+To bind a ciphertext to one key, derive a commitment alongside the encryption key and transmit it with the ciphertext.
+
+```rust
+use turkey::sha2::hkdf_sha256_expand;
+use turkey::{Error, SecretBuf, ct_cmp};
+
+// `master_key`: 32 uniformly random bytes, used only as input to this function.
+fn derive_committed(master_key: &[u8; 32]) -> Result<(SecretBuf<32>, [u8; 32]), Error> {
+    let mut encryption_key = SecretBuf::<32>::zeroed();
+    let mut commitment = [0u8; 32];
+    hkdf_sha256_expand(master_key, b"myapp v1 encryption", &mut *encryption_key)?;
+    hkdf_sha256_expand(master_key, b"myapp v1 commitment", &mut commitment)?;
+    Ok((encryption_key, commitment))
+}
+
+// Receiver: call before opening the ciphertext.
+fn derive_and_check(
+    master_key: &[u8; 32],
+    received_commitment: &[u8; 32],
+) -> Result<SecretBuf<32>, Error> {
+    let (encryption_key, expected) = derive_committed(master_key)?;
+    if !ct_cmp(&expected, received_commitment) {
+        return Err(Error::BadTag); // `encryption_key` is zeroized on drop
+    }
+    Ok(encryption_key)
+}
+```
+
+The commitment is public. It is identical for every message under the same key, so it reveals which messages share a key.
+
+## Usage notes
+
+- **Nonce reuse under the same key is catastrophic.** It reveals the XOR of the plaintexts and exposes the authentication subkey, which permits forgery.
+- **Limit random nonces to 2^32 messages per key.** Beyond that, use a session or [XChaCha20-Poly1305](./chacha20-poly1305.mdx).
+- **The session counter starts at zero on every initialization.** After a process restart, use a new key or a prefix that has never been used with that key. A random 4-byte prefix does not provide sufficient collision resistance.
+- **Use a separate key per direction**, or at minimum a distinct prefix.
+- **The maximum plaintext length is 2^36 - 32 bytes.** Longer inputs return `Err(Error::InvalidInput)`.
+- **AES-GCM is not key-committing.** Successful decryption does not prove which key was used. Transmit a [key commitment](#key-commitment) where this matters; placing it only in the AAD is not sufficient.
